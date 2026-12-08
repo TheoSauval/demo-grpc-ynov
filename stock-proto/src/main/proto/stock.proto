@@ -8,15 +8,19 @@ option java_outer_classname = "StockProto";
 
 service StockService {
   // Appel unaire : une demande, une reponse.
+  // INVALID_ARGUMENT si la reference est vide ou la quantite <= 0, NOT_FOUND si la reference est inconnue.
   rpc VerifierStock (DemandeStock) returns (ReponseStock);
 
-  // Flux serveur : une demande, plusieurs reponses.
+  // Flux serveur : une demande, plusieurs reponses. Categorie comparee sans tenir compte de la casse.
   rpc ListerProduits (FiltreProduits) returns (stream Produit);
 
   // Flux client : plusieurs demandes, une reponse.
+  // Une reference comptee plusieurs fois : le dernier comptage l'emporte.
+  // INVALID_ARGUMENT (et rien n'est pris en compte) si une reference est vide ou une quantite negative.
   rpc EnregistrerInventaire (stream Comptage) returns (BilanInventaire);
 
   // Flux bidirectionnel : plusieurs demandes, plusieurs reponses, en meme temps.
+  // Une demande refusee ne ferme pas le flux : la reponse porte acceptee=false et un motif.
   rpc ReserverEnDirect (stream DemandeReservation) returns (stream ReponseReservation);
 }
 
@@ -61,6 +65,6 @@ message DemandeReservation {
 message ReponseReservation {
   string reference = 1;
   bool acceptee = 2;
-  int32 stock_restant = 3;
-  string motif = 4;
+  int32 stock_restant = 3;   // stock apres traitement de cette demande (lu dans la meme operation)
+  string motif = 4;          // vide si acceptee, sinon "quantite invalide", "reference inconnue" ou "stock insuffisant"
 }

@@ -9,13 +9,18 @@ import fr.ynov.stock.grpc.Produit;
 import fr.ynov.stock.grpc.ReponseReservation;
 import fr.ynov.stock.grpc.ReponseStock;
 import fr.ynov.stock.grpc.StockServiceGrpc;
+import io.grpc.Status;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import net.devh.boot.grpc.server.service.GrpcService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 
-import java.util.ArrayList;
+import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * L'implementation du service decrit dans stock.proto.
@@ -28,21 +33,37 @@ public class StockGrpcService extends StockServiceGrpc.StockServiceImplBase {
 
     private final Entrepot entrepot;
 
-    public StockGrpcService(Entrepot entrepot) {
+    private final Duration pauseEntreProduits;
+
+    public StockGrpcService(Entrepot entrepot,
+            @Value("${stock.demo.pause-entre-produits:0ms}") Duration pauseEntreProduits) {
         this.entrepot = entrepot;
+        this.pauseEntreProduits = pauseEntreProduits;
     }
 
-    /** Appel unaire : une demande arrive, on envoie une reponse, puis on termine. */
+    /** Appel unaire : une demande arrive, on envoie une reponse (ou une erreur), puis on termine. */
     @Override
     public void verifierStock(DemandeStock demande, StreamObserver<ReponseStock> reponse) {
-        int enStock = entrepot.stock(demande.getReference());
-        boolean disponible = enStock >= demande.getQuantite();
-        log.info("VerifierStock : {} x {} demandes, {} en stock", demande.getQuantite(), demande.getReference(), enStock);
+        String reference = demande.getReference().strip();
+        if (reference.isEmpty()) {
+            reponse.onError(invalide("La reference est obligatoire"));
+            return;
+        }
+        if (demande.getQuantite() <= 0) {
+            reponse.onError(invalide("La quantite doit etre strictement positive (recu " + demande.getQuantite() + ")"));
+            return;
+        }
+        if (entrepot.article(reference).isEmpty()) {
+            reponse.onError(Status.NOT_FOUND.withDescription("Reference inconnue : " + reference).asRuntimeException());
+            return;
+        }
+        int enStock = entrepot.stock(reference);
+        log.info("VerifierStock : {} x {} demandes, {} en stock", demande.getQuantite(), reference, enStock);
 
         reponse.onNext(ReponseStock.newBuilder()
-                .setReference(demande.getReference())
+                .setReference(reference)
                 .setQuantiteDisponible(enStock)
-                .setDisponible(disponible)
+                .setDisponible(enStock >= demande.getQuantite())
                 .build());
         reponse.onCompleted();
     }
@@ -50,11 +71,18 @@ public class StockGrpcService extends StockServiceGrpc.StockServiceImplBase {
     /** Flux serveur : une demande arrive, on envoie plusieurs reponses, une par une, puis on termine. */
     @Override
     public void listerProduits(FiltreProduits filtre, StreamObserver<Produit> reponse) {
+        ServerCallStreamObserver<Produit> appel = (ServerCallStreamObserver<Produit>) reponse;
+        String categorie = filtre.getCategorie().strip();
         for (Entrepot.Article article : entrepot.articles()) {
-            if (!filtre.getCategorie().isEmpty() && !filtre.getCategorie().equals(article.categorie())) {
+            if (!categorie.isEmpty() && !categorie.equalsIgnoreCase(article.categorie())) {
                 continue;
             }
-            attendre(500);   // pour voir les produits arriver un par un
+            attendre(pauseEntreProduits);   // pour voir les produits arriver un par un
+            if (appel.isCancelled()) {
+                // Le client est parti (deadline depassee, annulation) : inutile de continuer a envoyer.
+                log.info("ListerProduits : appel annule par le client, arret de l'envoi");
+                return;
+            }
             log.info("ListerProduits : envoi de {}", article.reference());
             reponse.onNext(Produit.newBuilder()
                     .setReference(article.reference())
@@ -68,23 +96,29 @@ public class StockGrpcService extends StockServiceGrpc.StockServiceImplBase {
 
     /**
      * Flux client : le client envoie plusieurs messages, on repond une seule fois, a la fin.
-     * On renvoie un objet qui sera appele a chaque message recu.
+     * On renvoie un objet qui sera appele a chaque message recu (jamais en parallele pour un meme appel).
      */
     @Override
     public StreamObserver<Comptage> enregistrerInventaire(StreamObserver<BilanInventaire> reponse) {
         return new StreamObserver<>() {
-            private int comptees = 0;
-            private final List<String> enEcart = new ArrayList<>();
+            /** Reference -> quantite comptee ; un nouveau comptage d'une meme reference remplace le precedent. */
+            private final Map<String, Integer> comptages = new LinkedHashMap<>();
+            private boolean enErreur;
 
             @Override
             public void onNext(Comptage comptage) {
-                int enStock = entrepot.stock(comptage.getReference());
-                log.info("EnregistrerInventaire : recu {} = {} (stock connu : {})",
-                        comptage.getReference(), comptage.getQuantiteComptee(), enStock);
-                comptees++;
-                if (comptage.getQuantiteComptee() != enStock) {
-                    enEcart.add(comptage.getReference());
+                if (enErreur) {
+                    return;
                 }
+                String reference = comptage.getReference().strip();
+                if (reference.isEmpty() || comptage.getQuantiteComptee() < 0) {
+                    enErreur = true;
+                    reponse.onError(invalide("Comptage invalide (" + (comptages.size() + 1) + "e reference) : "
+                            + "reference obligatoire et quantite >= 0"));
+                    return;
+                }
+                log.info("EnregistrerInventaire : recu {} = {}", reference, comptage.getQuantiteComptee());
+                comptages.put(reference, comptage.getQuantiteComptee());
             }
 
             @Override
@@ -94,9 +128,16 @@ public class StockGrpcService extends StockServiceGrpc.StockServiceImplBase {
 
             @Override
             public void onCompleted() {
+                if (enErreur) {
+                    return;
+                }
+                List<String> enEcart = comptages.entrySet().stream()
+                        .filter(c -> c.getValue() != entrepot.stock(c.getKey()))
+                        .map(Map.Entry::getKey)
+                        .toList();
                 log.info("EnregistrerInventaire : le client a fini, envoi du bilan");
                 reponse.onNext(BilanInventaire.newBuilder()
-                        .setReferencesComptees(comptees)
+                        .setReferencesComptees(comptages.size())
                         .setEcarts(enEcart.size())
                         .addAllReferencesEnEcart(enEcart)
                         .build());
@@ -112,15 +153,15 @@ public class StockGrpcService extends StockServiceGrpc.StockServiceImplBase {
 
             @Override
             public void onNext(DemandeReservation demande) {
-                boolean acceptee = entrepot.reserver(demande.getReference(), demande.getQuantite());
-                int restant = entrepot.stock(demande.getReference());
-                log.info("ReserverEnDirect : {} x {} -> {} (reste {})", demande.getQuantite(), demande.getReference(),
-                        acceptee ? "acceptee" : "refusee", restant);
+                String reference = demande.getReference().strip();
+                Entrepot.Reservation resultat = entrepot.reserver(reference, demande.getQuantite());
+                log.info("ReserverEnDirect : {} x {} -> {} (reste {})", demande.getQuantite(), reference,
+                        resultat.acceptee() ? "acceptee" : "refusee : " + resultat.motif(), resultat.stockRestant());
                 reponse.onNext(ReponseReservation.newBuilder()
-                        .setReference(demande.getReference())
-                        .setAcceptee(acceptee)
-                        .setStockRestant(restant)
-                        .setMotif(acceptee ? "" : "stock insuffisant")
+                        .setReference(reference)
+                        .setAcceptee(resultat.acceptee())
+                        .setStockRestant(resultat.stockRestant())
+                        .setMotif(resultat.motif())
                         .build());
             }
 
@@ -136,12 +177,16 @@ public class StockGrpcService extends StockServiceGrpc.StockServiceImplBase {
         };
     }
 
-    private static void attendre(long ms) {
-        if (ms <= 0) {
+    private static RuntimeException invalide(String message) {
+        return Status.INVALID_ARGUMENT.withDescription(message).asRuntimeException();
+    }
+
+    private static void attendre(Duration duree) {
+        if (duree.isZero() || duree.isNegative()) {
             return;
         }
         try {
-            Thread.sleep(ms);
+            Thread.sleep(duree.toMillis());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

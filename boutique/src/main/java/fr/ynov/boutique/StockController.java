@@ -10,7 +10,15 @@ import fr.ynov.stock.grpc.ReponseReservation;
 import fr.ynov.stock.grpc.ReponseStock;
 import fr.ynov.stock.grpc.StockServiceGrpc;
 import io.grpc.stub.StreamObserver;
-import net.devh.boot.grpc.client.inject.GrpcClient;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.PositiveOrZero;
+import jakarta.validation.constraints.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,15 +28,19 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
-/** L'API HTTP de la boutique. Chaque adresse declenche un appel gRPC vers le serveur de stock. */
+/**
+ * L'API HTTP de la boutique. Chaque adresse declenche un appel gRPC vers le serveur de stock.
+ * Tout appel a une deadline : si le serveur ne repond pas a temps, l'appel est abandonne (HTTP 504) au lieu
+ * de bloquer la requete HTTP indefiniment. Les erreurs gRPC sont traduites par {@link GestionnaireErreurs}.
+ */
 @RestController
 public class StockController {
 
@@ -39,13 +51,15 @@ public class StockController {
     public record ProduitVu(String reference, String nom, String categorie, int stock) {
     }
 
-    public record ComptageEnvoye(String reference, int quantiteComptee) {
+    public record ComptageEnvoye(@NotBlank @Size(max = 64) String reference,
+                                 @NotNull @PositiveOrZero Integer quantiteComptee) {
     }
 
     public record BilanVu(int referencesComptees, int ecarts, List<String> referencesEnEcart) {
     }
 
-    public record ReservationDemandee(String reference, int quantite) {
+    public record ReservationDemandee(@NotBlank @Size(max = 64) String reference,
+                                      @NotNull @Positive Integer quantite) {
     }
 
     public record ReservationVue(String reference, boolean acceptee, int stockRestant, String motif) {
@@ -53,28 +67,37 @@ public class StockController {
 
     private static final Logger log = LoggerFactory.getLogger(StockController.class);
 
-    /** Le client "bloquant" : chaque appel attend la reponse. Genere a partir de stock.proto. */
-    @GrpcClient("stock")
-    private StockServiceGrpc.StockServiceBlockingStub stock;
+    /** Marge laissee a la deadline gRPC pour se declencher avant notre propre garde-fou. */
+    private static final long MARGE_MS = 1_000;
 
-    /** Le client "asynchrone" : indispensable des que c'est le client qui envoie un flux. */
-    @GrpcClient("stock")
-    private StockServiceGrpc.StockServiceStub stockAsync;
+    private final StockServiceGrpc.StockServiceBlockingStub stock;
+    private final StockServiceGrpc.StockServiceStub stockAsync;
+    private final StockProperties reglages;
+
+    public StockController(StockServiceGrpc.StockServiceBlockingStub stockBloquant,
+                           StockServiceGrpc.StockServiceStub stockAsynchrone, StockProperties reglages) {
+        this.stock = stockBloquant;
+        this.stockAsync = stockAsynchrone;
+        this.reglages = reglages;
+    }
 
     /** Appel unaire : on appelle la methode distante comme une methode locale, et on attend la reponse. */
     @GetMapping("/stock/{reference}")
-    public StockVu stock(@PathVariable String reference, @RequestParam(defaultValue = "1") int quantite) {
-        ReponseStock reponse = stock.verifierStock(DemandeStock.newBuilder()
-                .setReference(reference)
-                .setQuantite(quantite)
-                .build());
+    public StockVu stock(@PathVariable @NotBlank @Size(max = 64) String reference,
+                         @RequestParam(defaultValue = "1") @Min(1) @Max(1_000_000) int quantite) {
+        ReponseStock reponse = stock.withDeadlineAfter(reglages.delaiAppel().toMillis(), TimeUnit.MILLISECONDS)
+                .verifierStock(DemandeStock.newBuilder()
+                        .setReference(reference)
+                        .setQuantite(quantite)
+                        .build());
         return new StockVu(reponse.getReference(), reponse.getQuantiteDisponible(), reponse.getDisponible());
     }
 
     /** Flux serveur : l'appel renvoie un iterateur ; chaque next() attend le message suivant du serveur. */
     @GetMapping("/produits")
-    public List<ProduitVu> produits(@RequestParam(defaultValue = "") String categorie) {
-        Iterator<Produit> flux = stock.listerProduits(FiltreProduits.newBuilder().setCategorie(categorie).build());
+    public List<ProduitVu> produits(@RequestParam(defaultValue = "") @Size(max = 64) String categorie) {
+        Iterator<Produit> flux = stock.withDeadlineAfter(reglages.delaiFlux().toMillis(), TimeUnit.MILLISECONDS)
+                .listerProduits(FiltreProduits.newBuilder().setCategorie(categorie).build());
 
         List<ProduitVu> recus = new ArrayList<>();
         while (flux.hasNext()) {
@@ -88,28 +111,33 @@ public class StockController {
 
     /** Flux client : on envoie les comptages un par un, puis on signale la fin ; le bilan arrive alors. */
     @PostMapping("/inventaire")
-    public BilanVu inventaire(@RequestBody List<ComptageEnvoye> comptages) throws Exception {
+    public BilanVu inventaire(@RequestBody @NotEmpty @Size(max = 1000) List<@NotNull @Valid ComptageEnvoye> comptages) {
         CompletableFuture<BilanInventaire> bilanRecu = new CompletableFuture<>();
+        Duration delai = reglages.delaiFlux();
 
         // 1. On ouvre l'appel en donnant l'objet qui recevra la reponse du serveur
-        StreamObserver<Comptage> envoi = stockAsync.enregistrerInventaire(new StreamObserver<>() {
-            @Override
-            public void onNext(BilanInventaire bilan) {
-                bilanRecu.complete(bilan);
-            }
+        StreamObserver<Comptage> envoi = stockAsync.withDeadlineAfter(delai.toMillis(), TimeUnit.MILLISECONDS)
+                .enregistrerInventaire(new StreamObserver<>() {
+                    @Override
+                    public void onNext(BilanInventaire bilan) {
+                        bilanRecu.complete(bilan);
+                    }
 
-            @Override
-            public void onError(Throwable erreur) {
-                bilanRecu.completeExceptionally(erreur);
-            }
+                    @Override
+                    public void onError(Throwable erreur) {
+                        bilanRecu.completeExceptionally(erreur);
+                    }
 
-            @Override
-            public void onCompleted() {
-            }
-        });
+                    @Override
+                    public void onCompleted() {
+                    }
+                });
 
-        // 2. On envoie les messages
+        // 2. On envoie les messages (inutile de continuer si le serveur a deja repondu par une erreur)
         for (ComptageEnvoye comptage : comptages) {
+            if (bilanRecu.isDone()) {
+                break;
+            }
             log.info("EnregistrerInventaire : envoi de {} = {}", comptage.reference(), comptage.quantiteComptee());
             envoi.onNext(Comptage.newBuilder()
                     .setReference(comptage.reference())
@@ -117,48 +145,57 @@ public class StockController {
                     .build());
         }
 
-        // 3. On dit au serveur qu'on a fini, et on attend sa reponse
+        // 3. On dit au serveur qu'on a fini, et on attend sa reponse (ou son erreur)
         envoi.onCompleted();
-        BilanInventaire bilan = bilanRecu.get(10, TimeUnit.SECONDS);
+        BilanInventaire bilan = Attente.resultat(bilanRecu, delai.toMillis() + MARGE_MS);
         return new BilanVu(bilan.getReferencesComptees(), bilan.getEcarts(), bilan.getReferencesEnEcartList());
     }
 
     /** Flux bidirectionnel : on envoie des demandes pendant que les reponses arrivent. */
     @PostMapping("/reservations")
-    public List<ReservationVue> reserver(@RequestBody List<ReservationDemandee> demandes) throws Exception {
-        List<ReservationVue> reponses = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch termine = new CountDownLatch(1);
+    public List<ReservationVue> reserver(
+            @RequestBody @NotEmpty @Size(max = 100) List<@NotNull @Valid ReservationDemandee> demandes) {
+        List<ReservationVue> reponses = new CopyOnWriteArrayList<>();
+        CompletableFuture<Void> termine = new CompletableFuture<>();
+        Duration pause = reglages.pauseEntreReservations();
+        // La deadline couvre les pauses de demonstration en plus du delai normal d'un flux
+        long delaiMs = reglages.delaiFlux().toMillis() + pause.toMillis() * demandes.size();
 
-        StreamObserver<DemandeReservation> envoi = stockAsync.reserverEnDirect(new StreamObserver<>() {
-            @Override
-            public void onNext(ReponseReservation reponse) {
-                log.info("ReserverEnDirect : <- reponse pour {} : {}", reponse.getReference(),
-                        reponse.getAcceptee() ? "acceptee" : "refusee");
-                reponses.add(new ReservationVue(reponse.getReference(), reponse.getAcceptee(),
-                        reponse.getStockRestant(), reponse.getMotif()));
-            }
+        StreamObserver<DemandeReservation> envoi = stockAsync.withDeadlineAfter(delaiMs, TimeUnit.MILLISECONDS)
+                .reserverEnDirect(new StreamObserver<>() {
+                    @Override
+                    public void onNext(ReponseReservation reponse) {
+                        log.info("ReserverEnDirect : <- reponse pour {} : {}", reponse.getReference(),
+                                reponse.getAcceptee() ? "acceptee" : "refusee");
+                        reponses.add(new ReservationVue(reponse.getReference(), reponse.getAcceptee(),
+                                reponse.getStockRestant(), reponse.getMotif()));
+                    }
 
-            @Override
-            public void onError(Throwable erreur) {
-                termine.countDown();
-            }
+                    @Override
+                    public void onError(Throwable erreur) {
+                        // Auparavant ignoree : la boutique renvoyait 200 avec une liste vide ou partielle
+                        termine.completeExceptionally(erreur);
+                    }
 
-            @Override
-            public void onCompleted() {
-                termine.countDown();
-            }
-        });
+                    @Override
+                    public void onCompleted() {
+                        termine.complete(null);
+                    }
+                });
 
         for (ReservationDemandee demande : demandes) {
+            if (termine.isDone()) {
+                break;   // le serveur a deja coupe l'echange (erreur) : on arrete d'envoyer
+            }
             log.info("ReserverEnDirect : -> demande de {} x {}", demande.quantite(), demande.reference());
             envoi.onNext(DemandeReservation.newBuilder()
                     .setReference(demande.reference())
                     .setQuantite(demande.quantite())
                     .build());
-            Thread.sleep(300);   // pour voir les reponses arriver entre deux demandes
+            Attente.pause(pause);   // pour voir les reponses arriver entre deux demandes
         }
         envoi.onCompleted();
-        termine.await(10, TimeUnit.SECONDS);
-        return reponses;
+        Attente.resultat(termine, delaiMs + MARGE_MS);
+        return List.copyOf(reponses);
     }
 }
